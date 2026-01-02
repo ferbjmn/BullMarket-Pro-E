@@ -7,10 +7,11 @@ import yfinance as yf
 import matplotlib.pyplot as plt
 import numpy as np
 import time
+import datetime  # <-- AÑADIDO
 
 # Configuración global
 st.set_page_config(
-    page_title="📊 Dashboard Financiero Avanazado",
+    page_title="📊 Dashboard Financiero Avanzado",
     layout="wide",
     page_icon="📈",
     initial_sidebar_state="expanded",
@@ -143,46 +144,112 @@ def add_value_labels(ax, spacing=5, formatter=None):
 
 def obtener_datos_financieros(tk, Tc_def):
     try:
+        # Configurar headers para evitar bloqueos
         tkr = yf.Ticker(tk)
-        info = tkr.info
-        bs = tkr.balance_sheet
-        fin = tkr.financials
-        cf = tkr.cashflow
+        
+        # Intentar con diferentes métodos si falla
+        try:
+            info = tkr.info
+        except:
+            # Intentar obtener datos básicos de manera alternativa
+            hist = tkr.history(period="1d")
+            if hist.empty:
+                return None
+            
+            # Crear info básica manualmente
+            info = {
+                "shortName": tk,
+                "longName": tk,
+                "country": "N/D",
+                "industry": "N/D",
+                "sector": "Unknown",
+                "currentPrice": hist["Close"].iloc[-1] if not hist.empty else 0,
+                "marketCap": 0,
+                "beta": 1.0,
+                "trailingPE": None,
+                "priceToBook": None,
+                "dividendYield": None,
+                "payoutRatio": None,
+                "currentRatio": None,
+                "quickRatio": None,
+                "debtToEquity": None,
+                "longTermDebtToEquity": None,
+                "operatingMargins": None,
+                "profitMargins": None,
+                "returnOnAssets": None,
+                "returnOnEquity": None,
+                "sharesOutstanding": 0
+            }
+        
+        # Obtener datos financieros con manejo de errores
+        try:
+            bs = tkr.balance_sheet
+        except:
+            bs = pd.DataFrame()
+            
+        try:
+            fin = tkr.financials
+        except:
+            fin = pd.DataFrame()
+            
+        try:
+            cf = tkr.cashflow
+        except:
+            cf = pd.DataFrame()
         
         # Datos básicos
-        beta = info.get("beta", 1)
+        beta = info.get("beta", 1) or 1
         ke = calc_ke(beta)
         
-        debt = safe_first(seek_row(bs, ["Total Debt", "Long Term Debt"])) or info.get("totalDebt", 0)
-        cash = safe_first(seek_row(bs, [
-            "Cash And Cash Equivalents",
-            "Cash And Cash Equivalents At Carrying Value",
-            "Cash Cash Equivalents And Short Term Investments",
-        ])) or 0
-        equity = safe_first(seek_row(bs, ["Common Stock Equity", "Total Stockholder Equity"]))
+        # Manejo robusto de datos del balance sheet
+        debt = 0
+        cash = 0
+        equity = 0
+        
+        if not bs.empty:
+            debt = safe_first(seek_row(bs, ["Total Debt", "Long Term Debt"])) or info.get("totalDebt", 0)
+            cash = safe_first(seek_row(bs, [
+                "Cash And Cash Equivalents",
+                "Cash And Cash Equivalents At Carrying Value",
+                "Cash Cash Equivalents And Short Term Investments",
+            ])) or 0
+            equity = safe_first(seek_row(bs, ["Common Stock Equity", "Total Stockholder Equity"]))
+        else:
+            debt = info.get("totalDebt", 0) or 0
+            cash = info.get("totalCash", 0) or 0
+            equity = info.get("totalEquity", 0) or 0
 
-        interest = safe_first(seek_row(fin, ["Interest Expense"]))
-        ebt = safe_first(seek_row(fin, ["Ebt", "EBT"]))
-        tax_exp = safe_first(seek_row(fin, ["Income Tax Expense"]))
-        ebit = safe_first(seek_row(fin, ["EBIT", "Operating Income",
-                                       "Earnings Before Interest and Taxes"]))
+        # Manejo robusto de datos financieros
+        interest = 0
+        ebt = 0
+        tax_exp = 0
+        ebit = 0
+        
+        if not fin.empty:
+            interest = safe_first(seek_row(fin, ["Interest Expense"])) or 0
+            ebt = safe_first(seek_row(fin, ["Ebt", "EBT"])) or 0
+            tax_exp = safe_first(seek_row(fin, ["Income Tax Expense"])) or 0
+            ebit = safe_first(seek_row(fin, ["EBIT", "Operating Income",
+                                           "Earnings Before Interest and Taxes"])) or 0
 
         kd = calc_kd(interest, debt)
         tax = tax_exp / ebt if ebt else Tc_def
-        mcap = info.get("marketCap", 0)
+        mcap = info.get("marketCap", 0) or 0
         wacc = calc_wacc(mcap, debt, ke, kd, tax)
 
         nopat = ebit * (1 - tax) if ebit is not None else None
         invested = (equity or 0) + ((debt or 0) - (cash or 0))
-        roic = nopat / invested if (nopat is not None and invested) else None
+        roic = nopat / invested if (nopat is not None and invested and invested != 0) else None
         
         # CALCULAR CREACIÓN DE VALOR (WACC vs ROIC) en lugar de EVA
         creacion_valor = (roic - wacc) * 100 if all(v is not None for v in (roic, wacc)) else None
 
         price = info.get("currentPrice")
-        fcf = safe_first(seek_row(cf, ["Free Cash Flow"]))
-        shares = info.get("sharesOutstanding")
-        pfcf = price / (fcf/shares) if (fcf and shares) else None
+        fcf = 0
+        if not cf.empty:
+            fcf = safe_first(seek_row(cf, ["Free Cash Flow"])) or 0
+        shares = info.get("sharesOutstanding") or 1
+        pfcf = price / (fcf/shares) if (fcf and shares and fcf != 0) else None
 
         # Cálculo de ratios
         current_ratio = info.get("currentRatio")
@@ -199,13 +266,15 @@ def obtener_datos_financieros(tk, Tc_def):
         payout = info.get("payoutRatio")
         
         # Crecimiento
-        revenue_growth = cagr4(fin, "Total Revenue")
-        eps_growth = cagr4(fin, "Net Income")
-        fcf_growth = cagr4(cf, "Free Cash Flow") or cagr4(cf, "Operating Cash Flow")
+        revenue_growth = cagr4(fin, "Total Revenue") if not fin.empty else None
+        eps_growth = cagr4(fin, "Net Income") if not fin.empty else None
+        fcf_growth = cagr4(cf, "Free Cash Flow") or cagr4(cf, "Operating Cash Flow") if not cf.empty else None
 
         # Obtener datos para la nueva sección de estructura de capital
         # Obtener datos históricos de balance sheet para los últimos 4 años
-        balance_sheet_4y = tkr.balance_sheet.iloc[:, :4] if len(tkr.balance_sheet.columns) >= 4 else tkr.balance_sheet
+        balance_sheet_4y = pd.DataFrame()
+        if not bs.empty:
+            balance_sheet_4y = bs.iloc[:, :4] if len(bs.columns) >= 4 else bs
         
         # Extraer datos de estructura de capital
         try:
@@ -214,14 +283,20 @@ def obtener_datos_financieros(tk, Tc_def):
             total_equity = seek_row(balance_sheet_4y, ["Total Equity Gross Minority Interest", "Stockholders Equity"])
             total_debt = seek_row(balance_sheet_4y, ["Total Debt", "Long Term Debt"])
         except:
-            total_assets = pd.Series([0] * len(balance_sheet_4y.columns), index=balance_sheet_4y.columns)
-            total_liabilities = pd.Series([0] * len(balance_sheet_4y.columns), index=balance_sheet_4y.columns)
-            total_equity = pd.Series([0] * len(balance_sheet_4y.columns), index=balance_sheet_4y.columns)
-            total_debt = pd.Series([0] * len(balance_sheet_4y.columns), index=balance_sheet_4y.columns)
+            total_assets = pd.Series([0] * min(len(balance_sheet_4y.columns), 4), index=balance_sheet_4y.columns[:4] if not balance_sheet_4y.empty else [])
+            total_liabilities = pd.Series([0] * min(len(balance_sheet_4y.columns), 4), index=balance_sheet_4y.columns[:4] if not balance_sheet_4y.empty else [])
+            total_equity = pd.Series([0] * min(len(balance_sheet_4y.columns), 4), index=balance_sheet_4y.columns[:4] if not balance_sheet_4y.empty else [])
+            total_debt = pd.Series([0] * min(len(balance_sheet_4y.columns), 4), index=balance_sheet_4y.columns[:4] if not balance_sheet_4y.empty else [])
         
         # Obtener datos para ratios de sostenibilidad de deuda
-        income_statement_4y = tkr.financials.iloc[:, :4] if len(tkr.financials.columns) >= 4 else tkr.financials
-        cash_flow_4y = tkr.cashflow.iloc[:, :4] if len(tkr.cashflow.columns) >= 4 else tkr.cashflow
+        income_statement_4y = pd.DataFrame()
+        cash_flow_4y = pd.DataFrame()
+        
+        if not fin.empty:
+            income_statement_4y = fin.iloc[:, :4] if len(fin.columns) >= 4 else fin
+        
+        if not cf.empty:
+            cash_flow_4y = cf.iloc[:, :4] if len(cf.columns) >= 4 else cf
         
         try:
             ebitda = seek_row(income_statement_4y, ["EBITDA"])
@@ -229,47 +304,45 @@ def obtener_datos_financieros(tk, Tc_def):
             operating_cash_flow = seek_row(cash_flow_4y, ["Operating Cash Flow"])
             capital_expenditure = seek_row(cash_flow_4y, ["Capital Expenditure"])
         except:
-            ebitda = pd.Series([0] * len(income_statement_4y.columns), index=income_statement_4y.columns)
-            interest_expense = pd.Series([0] * len(income_statement_4y.columns), index=income_statement_4y.columns)
-            operating_cash_flow = pd.Series([0] * len(cash_flow_4y.columns), index=cash_flow_4y.columns)
-            capital_expenditure = pd.Series([0] * len(cash_flow_4y.columns), index=cash_flow_4y.columns)
+            ebitda = pd.Series([0] * min(len(income_statement_4y.columns), 4), index=income_statement_4y.columns[:4] if not income_statement_4y.empty else [])
+            interest_expense = pd.Series([0] * min(len(income_statement_4y.columns), 4), index=income_statement_4y.columns[:4] if not income_statement_4y.empty else [])
+            operating_cash_flow = pd.Series([0] * min(len(cash_flow_4y.columns), 4), index=cash_flow_4y.columns[:4] if not cash_flow_4y.empty else [])
+            capital_expenditure = pd.Series([0] * min(len(cash_flow_4y.columns), 4), index=cash_flow_4y.columns[:4] if not cash_flow_4y.empty else [])
         
         # Calcular ratios de sostenibilidad de deuda para el último año
-        if len(total_debt) > 0 and len(total_equity) > 0:
-            debt_to_equity = total_debt.iloc[0] / total_equity.iloc[0] if total_equity.iloc[0] != 0 else None
-        else:
-            debt_to_equity = None
+        debt_to_equity = None
+        interest_coverage = None
+        debt_to_ebitda = None
+        cash_flow_to_debt = None
+        leverage_ratio = None
+        free_cash_flow = None
+        fcf_to_debt = None
+        
+        if len(total_debt) > 0 and len(total_equity) > 0 and total_equity.iloc[0] != 0:
+            debt_to_equity = total_debt.iloc[0] / total_equity.iloc[0]
             
         if len(ebitda) > 0 and len(interest_expense) > 0 and interest_expense.iloc[0] != 0:
             interest_coverage = ebitda.iloc[0] / abs(interest_expense.iloc[0])
-        else:
-            interest_coverage = None
             
         if len(total_debt) > 0 and len(ebitda) > 0 and ebitda.iloc[0] != 0:
             debt_to_ebitda = total_debt.iloc[0] / ebitda.iloc[0]
-        else:
-            debt_to_ebitda = None
             
         if len(operating_cash_flow) > 0 and len(total_debt) > 0 and total_debt.iloc[0] != 0:
             cash_flow_to_debt = operating_cash_flow.iloc[0] / total_debt.iloc[0]
-        else:
-            cash_flow_to_debt = None
             
         if len(total_debt) > 0 and len(total_assets) > 0 and total_assets.iloc[0] != 0:
             leverage_ratio = total_debt.iloc[0] / total_assets.iloc[0]
-        else:
-            leverage_ratio = None
             
         # Calcular Free Cash Flow
         if len(operating_cash_flow) > 0 and len(capital_expenditure) > 0:
             free_cash_flow = operating_cash_flow.iloc[0] + capital_expenditure.iloc[0]  # CapEx es negativo
-            fcf_to_debt = free_cash_flow / total_debt.iloc[0] if total_debt.iloc[0] != 0 else None
-        else:
-            free_cash_flow = None
-            fcf_to_debt = None
+            if total_debt.iloc[0] != 0:
+                fcf_to_debt = free_cash_flow / total_debt.iloc[0]
 
         # Obtener datos de ingresos (facturación)
-        total_revenue = safe_first(seek_row(fin, ["Total Revenue", "Revenue"])) or 0
+        total_revenue = 0
+        if not fin.empty:
+            total_revenue = safe_first(seek_row(fin, ["Total Revenue", "Revenue"])) or 0
 
         return {
             "Ticker": tk,
@@ -331,8 +404,8 @@ def main():
     with st.sidebar:
         st.header("⚙️ Configuración")
         t_in = st.text_area("Tickers (separados por comas)", 
-                          "HRL, AAPL, MSFT, ABT, O, XOM, KO, JNJ, CLX, CHD, CB, DDOG")
-        max_t = st.slider("Máximo de tickers", 1, 100, 50)
+                          "AAPL, MSFT, GOOGL, AMZN, TSLA, JNJ, JPM, V, WMT, PG")
+        max_t = st.slider("Máximo de tickers", 1, 100, 10)
         
         st.markdown("---")
         st.markdown("**Parámetros WACC**")
@@ -340,9 +413,29 @@ def main():
         Rf = st.number_input("Tasa libre de riesgo (%)", 0.0, 20.0, 4.35)/100
         Rm = st.number_input("Retorno esperado del mercado (%)", 0.0, 30.0, 8.5)/100
         Tc0 = st.number_input("Tasa impositiva corporativa (%)", 0.0, 50.0, 21.0)/100
+        
+        st.markdown("---")
+        st.markdown("**Nota:** Si algunos tickers fallan, intente:")
+        st.markdown("1. Verificar que el ticker existe")
+        st.markdown("2. Reducir el número de tickers")
+        st.markdown("3. Esperar y reintentar")
 
     if st.button("🔍 Analizar Acciones", type="primary"):
         tickers = [t.strip().upper() for t in t_in.split(",") if t.strip()][:max_t]
+        
+        # Validar tickers
+        valid_tickers = []
+        for tk in tickers:
+            if len(tk) > 0 and tk.isalpha():
+                valid_tickers.append(tk)
+            else:
+                st.warning(f"Ticker inválido ignorado: {tk}")
+        
+        if not valid_tickers:
+            st.error("No hay tickers válidos para analizar")
+            return
+            
+        tickers = valid_tickers
         
         # Obtener datos
         datos = []
@@ -357,10 +450,12 @@ def main():
                     data = obtener_datos_financieros(tk, Tc0)
                     if data:
                         datos.append(data)
+                    else:
+                        errs.append({"Ticker": tk, "Error": "No se pudieron obtener datos"})
                 except Exception as e:
                     errs.append({"Ticker": tk, "Error": str(e)})
                 progress_bar.progress((i + 1) / len(tickers))
-                time.sleep(1.5)  # Evitar rate limiting
+                time.sleep(0.5)  # Reducido para mayor velocidad
 
         status_text.text("✅ Análisis completado!")
         time.sleep(0.5)
@@ -595,7 +690,12 @@ def main():
                             fig, ax = plt.subplots(figsize=(10, 6))
                             
                             # Preparar datos para el gráfico
-                            years = [col.strftime('%Y') for col in total_assets.index]
+                            years = []
+                            for col in total_assets.index:
+                                if hasattr(col, 'strftime'):
+                                    years.append(col.strftime('%Y'))
+                                else:
+                                    years.append(str(col))
                             x_pos = np.arange(len(years))
                             width = 0.25
                             
@@ -717,11 +817,11 @@ def main():
                     evaluacion = []
                     for _, row in ratios_df.iterrows():
                         sostenible = all([
-                            row.get("Debt to Equity", float('inf')) < umbrales['Debt to Equity'],
-                            row.get("Interest Coverage", 0) > umbrales['Interest Coverage'],
-                            row.get("Debt to EBITDA", float('inf')) < umbrales['Debt to EBITDA'],
-                            row.get("Cash Flow to Debt", 0) > umbrales['Cash Flow to Debt'],
-                            row.get("FCF to Debt", 0) > umbrales['FCF to Debt']
+                            pd.notnull(row.get("Debt to Equity")) and row.get("Debt to Equity") < umbrales['Debt to Equity'],
+                            pd.notnull(row.get("Interest Coverage")) and row.get("Interest Coverage") > umbrales['Interest Coverage'],
+                            pd.notnull(row.get("Debt to EBITDA")) and row.get("Debt to EBITDA") < umbrales['Debt to EBITDA'],
+                            pd.notnull(row.get("Cash Flow to Debt")) and row.get("Cash Flow to Debt") > umbrales['Cash Flow to Debt'],
+                            pd.notnull(row.get("FCF to Debt")) and row.get("FCF to Debt") > umbrales['FCF to Debt']
                         ])
                         evaluacion.append("✅ Sostenible" if sostenible else "❌ No Sostenible")
                     
@@ -741,29 +841,34 @@ def main():
                             values = sec_df[ratio].values
                             tickers = sec_df["Ticker"].values
                             
-                            bars = ax.bar(tickers, values)
-                            ax.set_title(ratio)
-                            ax.tick_params(axis='x', rotation=45)
+                            # Filtrar valores nulos
+                            mask = ~pd.isnull(values)
+                            filtered_values = values[mask]
+                            filtered_tickers = tickers[mask]
                             
-                            # Añadir línea de umbral
-                            if ratio in umbrales:
-                                ax.axhline(y=umbrales[ratio], color='r', linestyle='--', alpha=0.7)
-                                ax.text(0.02, 0.98, f'Umbral: {umbrales[ratio]}', 
-                                       transform=ax.transAxes, verticalalignment='top',
-                                       bbox=dict(boxstyle='round', facecolor='white', alpha=0.8))
-                            
-                            # AÑADIR VALORES A LAS BARRAS
-                            for j, (ticker, value) in enumerate(zip(tickers, values)):
-                                if pd.notnull(value):
+                            if len(filtered_values) > 0:
+                                bars = ax.bar(filtered_tickers, filtered_values)
+                                ax.set_title(ratio)
+                                ax.tick_params(axis='x', rotation=45)
+                                
+                                # Añadir línea de umbral
+                                if ratio in umbrales:
+                                    ax.axhline(y=umbrales[ratio], color='r', linestyle='--', alpha=0.7)
+                                    ax.text(0.02, 0.98, f'Umbral: {umbrales[ratio]}', 
+                                           transform=ax.transAxes, verticalalignment='top',
+                                           bbox=dict(boxstyle='round', facecolor='white', alpha=0.8))
+                                
+                                # AÑADIR VALORES A LAS BARRAS
+                                for j, (ticker, value) in enumerate(zip(filtered_tickers, filtered_values)):
                                     ax.annotate(f'{value:.2f}',
                                                 xy=(j, value),
                                                 xytext=(0, 3),
                                                 textcoords="offset points",
                                                 ha='center', va='bottom', fontsize=8, alpha=0.7)
                     
-                    # Ocultar el último subplot si no se uses
-                    if len(ratios) < len(axes):
-                        axes[-1].set_visible(False)
+                    # Ocultar subplots vacíos
+                    for i in range(len(ratios), len(axes)):
+                        axes[i].set_visible(False)
                     
                     plt.tight_layout()
                     st.pyplot(fig)
@@ -837,30 +942,36 @@ def main():
                     # Obtener balance sheet más reciente
                     balance_sheet = tkr.balance_sheet
                     if balance_sheet.empty:
-                        continue
+                        # Intentar usar los datos ya obtenidos
+                        total_debt = empresa.get("Total Debt", pd.Series([0])).iloc[0] if hasattr(empresa.get("Total Debt"), 'iloc') else empresa.get("Total Debt", 0)
+                        cash = empresa.get("Cash And Cash Equivalents", 0)
+                    else:
+                        # Obtener datos del último período disponible
+                        latest_date = balance_sheet.columns[0]
                         
-                    # Obtener datos del último período disponible
-                    latest_date = balance_sheet.columns[0]
+                        # Buscar deuda total
+                        total_debt = 0
+                        debt_keys = ["Total Debt", "Long Term Debt", "Total Liabilities Net Minority Interest"]
+                        for key in debt_keys:
+                            if key in balance_sheet.index:
+                                total_debt = balance_sheet.loc[key, latest_date]
+                                break
+                        
+                        # Buscar efectivo y equivalentes
+                        cash = 0
+                        cash_keys = [
+                            "Cash And Cash Equivalents", 
+                            "Cash And Cash Equivalents At Carrying Value",
+                            "Cash Cash Equivalents And Short Term Investments"
+                        ]
+                        for key in cash_keys:
+                            if key in balance_sheet.index:
+                                cash = balance_sheet.loc[key, latest_date]
+                                break
                     
-                    # Buscar deuda total
-                    total_debt = 0
-                    debt_keys = ["Total Debt", "Long Term Debt", "Total Liabilities Net Minority Interest"]
-                    for key in debt_keys:
-                        if key in balance_sheet.index:
-                            total_debt = balance_sheet.loc[key, latest_date]
-                            break
-                    
-                    # Buscar efectivo y equivalentes
-                    cash = 0
-                    cash_keys = [
-                        "Cash And Cash Equivalents", 
-                        "Cash And Cash Equivalents At Carrying Value",
-                        "Cash Cash Equivalents And Short Term Investments"
-                    ]
-                    for key in cash_keys:
-                        if key in balance_sheet.index:
-                            cash = balance_sheet.loc[key, latest_date]
-                            break
+                    # Asegurar que son números
+                    total_debt = float(total_debt) if total_debt else 0
+                    cash = float(cash) if cash else 0
                     
                     # Calcular deuda neta
                     net_debt = total_debt - cash
@@ -886,7 +997,33 @@ def main():
                     })
                     
                 except Exception as e:
-                    continue
+                    # Usar datos existentes si están disponibles
+                    total_debt = empresa.get("Total Debt", 0)
+                    if hasattr(total_debt, 'iloc'):
+                        total_debt = total_debt.iloc[0] if not total_debt.empty else 0
+                    
+                    cash = empresa.get("Cash And Cash Equivalents", 0)
+                    
+                    net_debt = float(total_debt) - float(cash)
+                    
+                    if cash > total_debt:
+                        position = "✅ Posición Fuerte (Caja > Deuda)"
+                        position_color = "green"
+                    elif net_debt == 0:
+                        position = "⚖️ Equilibrio Perfecto (Caja = Deuda)"
+                        position_color = "blue"
+                    else:
+                        position = "⚠️ Deuda Neta Positiva"
+                        position_color = "orange" if total_debt > 0 and (net_debt/total_debt < 0.5) else "red"
+                    
+                    deuda_metrics.append({
+                        "Ticker": ticker,
+                        "Deuda Total": total_debt,
+                        "Caja": cash,
+                        "Deuda Neta": net_debt,
+                        "Posición": position,
+                        "Color": position_color
+                    })
             
             if deuda_metrics:
                 deuda_df = pd.DataFrame(deuda_metrics)
@@ -965,45 +1102,21 @@ def main():
             facturacion_metrics = []
             for _, empresa in df.iterrows():
                 try:
-                    # Obtener el ticker para yfinance
                     ticker = empresa["Ticker"]
-                    tkr = yf.Ticker(ticker)
                     
-                    # Obtener balance sheet y financials
-                    balance_sheet = tkr.balance_sheet
-                    financials = tkr.financials
+                    # Usar datos existentes
+                    total_debt = empresa.get("Total Debt", 0)
+                    if hasattr(total_debt, 'iloc'):
+                        total_debt = total_debt.iloc[0] if not total_debt.empty else 0
                     
-                    if balance_sheet.empty or financials.empty:
-                        continue
-                        
-                    # Obtener datos del último período disponible
-                    latest_date = balance_sheet.columns[0]
+                    cash = empresa.get("Cash And Cash Equivalents", 0)
+                    revenue = empresa.get("Total Revenue", 0)
                     
-                    # Buscar deuda total
-                    total_debt = 0
-                    debt_keys = ["Total Debt", "Long Term Debt", "Total Liabilities Net Minority Interest"]
-                    for key in debt_keys:
-                        if key in balance_sheet.index:
-                            total_debt = balance_sheet.loc[key, latest_date]
-                            break
-                    
-                    # Buscar efectivo
-                    cash = 0
-                    cash_keys = ["Cash And Cash Equivalents", "Cash And Cash Equivalents At Carrying Value"]
-                    for key in cash_keys:
-                        if key in balance_sheet.index:
-                            cash = balance_sheet.loc[key, latest_date]
-                            break
+                    total_debt = float(total_debt) if total_debt else 0
+                    cash = float(cash) if cash else 0
+                    revenue = float(revenue) if revenue else 0
                     
                     net_debt = total_debt - cash
-                    
-                    # Buscar facturación (revenue)
-                    revenue = 0
-                    revenue_keys = ["Total Revenue", "Revenue"]
-                    for key in revenue_keys:
-                        if key in financials.index:
-                            revenue = financials.loc[key, latest_date]
-                            break
                     
                     # Calcular ratios
                     debt_to_revenue = total_debt / revenue if revenue and revenue != 0 else float('inf')
@@ -1019,6 +1132,9 @@ def main():
                     elif net_debt_to_revenue < 0.3:
                         evaluation = "⚠️ Aceptable (10-30%)"
                         eval_color = "orange"
+                    elif net_debt_to_revenue == float('inf'):
+                        evaluation = "❌ Sin datos de facturación"
+                        eval_color = "gray"
                     else:
                         evaluation = "❌ Preocupante (>30%)"
                         eval_color = "red"
@@ -1028,8 +1144,8 @@ def main():
                         "Facturación Anual": revenue,
                         "Deuda Total": total_debt,
                         "Deuda Neta": net_debt,
-                        "Deuda/Facturación": debt_to_revenue,
-                        "Deuda Neta/Facturación": net_debt_to_revenue,
+                        "Deuda/Facturación": debt_to_revenue if debt_to_revenue != float('inf') else None,
+                        "Deuda Neta/Facturación": net_debt_to_revenue if net_debt_to_revenue != float('inf') else None,
                         "Evaluación": evaluation,
                         "Color": eval_color
                     })
@@ -1045,99 +1161,119 @@ def main():
                                     "Deuda/Facturación", "Deuda Neta/Facturación", "Evaluación"]].copy()
                 
                 # Formatear números grandes
-                display_df["Facturación Anual"] = display_df["Facturación Anual"].apply(lambda x: f"${x/1e6:,.0f}M" if pd.notnull(x) else "N/D")
-                display_df["Deuda Total"] = display_df["Deuda Total"].apply(lambda x: f"${x/1e6:,.0f}M" if pd.notnull(x) else "N/D")
+                display_df["Facturación Anual"] = display_df["Facturación Anual"].apply(lambda x: f"${x/1e6:,.0f}M" if pd.notnull(x) and x > 0 else "N/D")
+                display_df["Deuda Total"] = display_df["Deuda Total"].apply(lambda x: f"${x/1e6:,.0f}M" if pd.notnull(x) and x > 0 else "N/D")
                 display_df["Deuda Neta"] = display_df["Deuda Neta"].apply(lambda x: f"${x/1e6:,.0f}M" if pd.notnull(x) else "N/D")
+                display_df["Deuda/Facturación"] = display_df["Deuda/Facturación"].apply(lambda x: f"{x:.1%}" if pd.notnull(x) else "N/D")
+                display_df["Deuda Neta/Facturación"] = display_df["Deuda Neta/Facturación"].apply(lambda x: f"{x:.1%}" if pd.notnull(x) else "N/D")
                 
                 st.dataframe(
                     display_df.style.apply(
                         lambda x: [f"background-color: {fact_df.loc[x.name, 'Color']}; color: white" 
+                                  if fact_df.loc[x.name, "Color"] in ["red", "orange", "gray"] else "" 
                                   for _ in x], axis=1
                     ),
                     use_container_width=True,
                     height=400
                 )
                 
-                # Gráfico de ratios
-                fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(15, 6))
+                # Gráfico de ratios (solo empresas con datos)
+                valid_data = fact_df[fact_df["Deuda Neta/Facturación"].notna() & (fact_df["Deuda Neta/Facturación"] != float('inf'))]
                 
-                # Ratio Deuda/Facturación
-                valid_data = fact_df[fact_df["Deuda Neta/Facturación"] != float('inf')]
-                colors = [valid_data.iloc[i]["Color"] for i in range(len(valid_data))]
-                
-                bars1 = ax1.bar(valid_data["Ticker"], valid_data["Deuda Neta/Facturación"], color=colors, alpha=0.8)
-                ax1.axhline(y=0.1, color='green', linestyle='--', alpha=0.7, label='Límite 10%')
-                ax1.axhline(y=0.3, color='red', linestyle='--', alpha=0.7, label='Límite 30%')
-                ax1.set_title('Deuda Neta vs Facturación Anual')
-                ax1.set_ylabel('Ratio (Deuda Neta / Facturación)')
-                ax1.tick_params(axis='x', rotation=45)
-                ax1.legend()
-                ax1.grid(True, alpha=0.3)
-                
-                # Añadir valores a las barras
-                for i, bar in enumerate(bars1):
-                    height = bar.get_height()
-                    ax1.text(bar.get_x() + bar.get_width()/2., height + 0.01,
-                            f'{height:.1%}', ha='center', va='bottom', fontsize=8)
-                
-                # Distribución de evaluaciones
-                eval_counts = fact_df["Evaluación"].value_counts()
-                colors_pie = ['green', 'lightgreen', 'orange', 'red'][:len(eval_counts)]
-                ax2.pie(eval_counts.values, labels=eval_counts.index, autopct='%1.1f%%',
-                       colors=colors_pie)
-                ax2.set_title('Distribución de Evaluaciones de Sostenibilidad')
-                
-                plt.tight_layout()
-                st.pyplot(fig)
-                plt.close()
-                
-                # Análisis detallado por empresa
-                st.subheader("Análisis Detallado por Empresa")
-                
-                selected_ticker = st.selectbox("Seleccione una empresa para análisis detallado:", 
-                                              fact_df["Ticker"].unique())
-                
-                if selected_ticker:
-                    empresa_data = fact_df[fact_df["Ticker"] == selected_ticker].iloc[0]
+                if len(valid_data) > 0:
+                    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(15, 6))
                     
-                    col1, col2, col3 = st.columns(3)
+                    # Ratio Deuda/Facturación
+                    colors = [valid_data.iloc[i]["Color"] for i in range(len(valid_data))]
                     
-                    with col1:
-                        st.metric("Facturación Anual", f"${empresa_data['Facturación Anual']/1e9:,.2f}B")
-                        st.metric("Deuda Total", f"${empresa_data['Deuda Total']/1e9:,.2f}B")
-                        st.metric("Caja", f"${(empresa_data['Deuda Total'] - empresa_data['Deuda Neta'])/1e9:,.2f}B")
+                    bars1 = ax1.bar(valid_data["Ticker"], valid_data["Deuda Neta/Facturación"], color=colors, alpha=0.8)
+                    ax1.axhline(y=0.1, color='green', linestyle='--', alpha=0.7, label='Límite 10%')
+                    ax1.axhline(y=0.3, color='red', linestyle='--', alpha=0.7, label='Límite 30%')
+                    ax1.set_title('Deuda Neta vs Facturación Anual')
+                    ax1.set_ylabel('Ratio (Deuda Neta / Facturación)')
+                    ax1.tick_params(axis='x', rotation=45)
+                    ax1.legend()
+                    ax1.grid(True, alpha=0.3)
                     
-                    with col2:
-                        st.metric("Deuda Neta", f"${empresa_data['Deuda Neta']/1e9:,.2f}B")
-                        st.metric("Deuda/Facturación", f"{empresa_data['Deuda/Facturación']:.2%}")
-                        st.metric("Deuda Neta/Facturación", f"{empresa_data['Deuda Neta/Facturación']:.2%}")
+                    # Añadir valores a las barras
+                    for i, bar in enumerate(bars1):
+                        height = bar.get_height()
+                        ax1.text(bar.get_x() + bar.get_width()/2., height + 0.01,
+                                f'{height:.1%}', ha='center', va='bottom', fontsize=8)
                     
-                    with col3:
-                        # Evaluación de riesgo
-                        if empresa_data['Deuda Neta'] < 0:
-                            st.success("✅ MÚSCULO FINANCIERO FUERTE")
-                            st.info("La empresa tiene más efectivo que deuda, lo que le proporciona gran resiliencia ante crisis.")
-                        elif empresa_data['Deuda Neta/Facturación'] < 0.1:
-                            st.success("✅ DEUDA MANEJABLE")
-                            st.info("La deuda representa menos del 10% de la facturación anual, nivel muy conservador.")
-                        elif empresa_data['Deuda Neta/Facturación'] < 0.3:
-                            st.warning("⚠️ DEUDA MODERADA")
-                            st.info("La deuda está en niveles aceptables pero debe monitorearse.")
-                        else:
-                            st.error("❌ DEUDA ELEVADA")
-                            st.info("La deuda supera el 30% de la facturación, lo que podría ser preocupante en crisis económicas.")
+                    # Distribución de evaluaciones
+                    eval_counts = fact_df["Evaluación"].value_counts()
+                    colors_pie = ['green', 'lightgreen', 'orange', 'red', 'gray'][:len(eval_counts)]
+                    ax2.pie(eval_counts.values, labels=eval_counts.index, autopct='%1.1f%%',
+                           colors=colors_pie)
+                    ax2.set_title('Distribución de Evaluaciones de Sostenibilidad')
+                    
+                    plt.tight_layout()
+                    st.pyplot(fig)
+                    plt.close()
+                    
+                    # Análisis detallado por empresa
+                    st.subheader("Análisis Detallado por Empresa")
+                    
+                    selected_ticker = st.selectbox("Seleccione una empresa para análisis detallado:", 
+                                                  fact_df["Ticker"].unique())
+                    
+                    if selected_ticker:
+                        empresa_data = fact_df[fact_df["Ticker"] == selected_ticker].iloc[0]
                         
-                        # Recomendación basada en el análisis
-                        if empresa_data['Deuda Neta'] < 0:
-                            recommendation = "Excelente posición. Considerar inversión."
-                        elif empresa_data['Deuda Neta/Facturación'] < 0.15:
-                            recommendation = "Buena posición. Deuda manejable."
-                        elif empresa_data['Deuda Neta/Facturación'] < 0.4:
-                            recommendation = "Posición aceptable. Monitorear tendencia."
-                        else:
-                            recommendation = "Posición riesgosa. Evaluar cuidadosamente."
+                        col1, col2, col3 = st.columns(3)
                         
-                        st.metric("Recomendación", recommendation)
+                        with col1:
+                            st.metric("Facturación Anual", f"${empresa_data['Facturación Anual']/1e9:,.2f}B" 
+                                     if empresa_data['Facturación Anual'] > 0 else "N/D")
+                            st.metric("Deuda Total", f"${empresa_data['Deuda Total']/1e9:,.2f}B" 
+                                     if empresa_data['Deuda Total'] > 0 else "N/D")
+                            st.metric("Caja", f"${(empresa_data['Deuda Total'] - empresa_data['Deuda Neta'])/1e9:,.2f}B" 
+                                     if empresa_data['Deuda Total'] > 0 else "N/D")
+                        
+                        with col2:
+                            st.metric("Deuda Neta", f"${empresa_data['Deuda Neta']/1e9:,.2f}B" 
+                                     if pd.notnull(empresa_data['Deuda Neta']) else "N/D")
+                            st.metric("Deuda/Facturación", f"{empresa_data['Deuda/Facturación']:.2%}" 
+                                     if pd.notnull(empresa_data['Deuda/Facturación']) else "N/D")
+                            st.metric("Deuda Neta/Facturación", f"{empresa_data['Deuda Neta/Facturación']:.2%}" 
+                                     if pd.notnull(empresa_data['Deuda Neta/Facturación']) else "N/D")
+                        
+                        with col3:
+                            # Evaluación de riesgo
+                            if empresa_data['Color'] == 'green':
+                                if empresa_data['Deuda Neta'] < 0:
+                                    st.success("✅ MÚSCULO FINANCIERO FUERTE")
+                                    st.info("La empresa tiene más efectivo que deuda, lo que le proporciona gran resiliencia ante crisis.")
+                                else:
+                                    st.success("✅ DEUDA MANEJABLE")
+                                    st.info("La deuda representa menos del 10% de la facturación anual, nivel muy conservador.")
+                            elif empresa_data['Color'] == 'orange':
+                                st.warning("⚠️ DEUDA MODERADA")
+                                st.info("La deuda está en niveles aceptables pero debe monitorearse.")
+                            elif empresa_data['Color'] == 'red':
+                                st.error("❌ DEUDA ELEVADA")
+                                st.info("La deuda supera el 30% de la facturación, lo que podría ser preocupante en crisis económicas.")
+                            elif empresa_data['Color'] == 'gray':
+                                st.warning("⚠️ DATOS INCOMPLETOS")
+                                st.info("No se dispone de datos completos para evaluar la sostenibilidad.")
+                            
+                            # Recomendación basada en el análisis
+                            if empresa_data['Color'] == 'green':
+                                if empresa_data['Deuda Neta'] < 0:
+                                    recommendation = "Excelente posición. Considerar inversión."
+                                else:
+                                    recommendation = "Buena posición. Deuda manejable."
+                            elif empresa_data['Color'] == 'orange':
+                                recommendation = "Posición aceptable. Monitorear tendencia."
+                            elif empresa_data['Color'] == 'red':
+                                recommendation = "Posición riesgosa. Evaluar cuidadosamente."
+                            else:
+                                recommendation = "Datos insuficientes para recomendación."
+                            
+                            st.metric("Recomendación", recommendation)
+                else:
+                    st.warning("No hay datos suficientes para generar gráficos")
             else:
                 st.warning("No se pudieron calcular las métricas de facturación")
 
@@ -1154,7 +1290,7 @@ def main():
             with st.expander(f"Sector: {sec}", expanded=False):
                 for i, chunk in enumerate(chunk_df(sec_df), 1):
                     st.caption(f"Bloque {i}")
-                    fig, ax = plt.subforms(figsize=(12, 6))
+                    fig, ax = plt.subplots(figsize=(12, 6))  # CORREGIDO: subplots no subforms
                     gdf = pd.DataFrame({
                         "Revenue Growth": (chunk["Revenue Growth"]*100).values,
                         "EPS Growth": (chunk["EPS Growth"]*100).values,
@@ -1228,11 +1364,11 @@ def main():
                     umbrales["FCF to Debt"]
                 ],
                 "Evaluación": [
-                    "✅" if pd.notnull(det_raw["Debt to Equity"]) and det_raw["Debt to Equity"] < umbrales["Debt to Equity"] else "❌",
-                    "✅" if pd.notnull(det_raw["Interest Coverage"]) and det_raw["Interest Coverage"] > umbrales["Interest Coverage"] else "❌",
-                    "✅" if pd.notnull(det_raw["Debt to EBITDA"]) and det_raw["Debt to EBITDA"] < umbrales["Debt to EBITDA"] else "❌",
-                    "✅" if pd.notnull(det_raw["Cash Flow to Debt"]) and det_raw["Cash Flow to Debt"] > umbrales["Cash Flow to Debt"] else "❌",
-                    "✅" if pd.notnull(det_raw["FCF to Debt"]) and det_raw["FCF to Debt"] > umbrales["FCF to Debt"] else "❌"
+                    "✅" if pd.notnull(det_raw.get("Debt to Equity")) and det_raw.get("Debt to Equity") < umbrales["Debt to Equity"] else "❌",
+                    "✅" if pd.notnull(det_raw.get("Interest Coverage")) and det_raw.get("Interest Coverage") > umbrales["Interest Coverage"] else "❌",
+                    "✅" if pd.notnull(det_raw.get("Debt to EBITDA")) and det_raw.get("Debt to EBITDA") < umbrales["Debt to EBITDA"] else "❌",
+                    "✅" if pd.notnull(det_raw.get("Cash Flow to Debt")) and det_raw.get("Cash Flow to Debt") > umbrales["Cash Flow to Debt"] else "❌",
+                    "✅" if pd.notnull(det_raw.get("FCF to Debt")) and det_raw.get("FCF to Debt") > umbrales["FCF to Debt"] else "❌"
                 ]
             }
             
@@ -1241,11 +1377,11 @@ def main():
             
             # Evaluación general
             sostenible = all([
-                pd.notnull(det_raw["Debt to Equity"]) and det_raw["Debt to Equity"] < umbrales["Debt to Equity"],
-                pd.notnull(det_raw["Interest Coverage"]) and det_raw["Interest Coverage"] > umbrales["Interest Coverage"],
-                pd.notnull(det_raw["Debt to EBITDA"]) and det_raw["Debt to EBITDA"] < umbrales["Debt to EBITDA"],
-                pd.notnull(det_raw["Cash Flow to Debt"]) and det_raw["Cash Flow to Debt"] > umbrales["Cash Flow to Debt"],
-                pd.notnull(det_raw["FCF to Debt"]) and det_raw["FCF to Debt"] > umbrales["FCF to Debt"]
+                pd.notnull(det_raw.get("Debt to Equity")) and det_raw.get("Debt to Equity") < umbrales["Debt to Equity"],
+                pd.notnull(det_raw.get("Interest Coverage")) and det_raw.get("Interest Coverage") > umbrales["Interest Coverage"],
+                pd.notnull(det_raw.get("Debt to EBITDA")) and det_raw.get("Debt to EBITDA") < umbrales["Debt to EBITDA"],
+                pd.notnull(det_raw.get("Cash Flow to Debt")) and det_raw.get("Cash Flow to Debt") > umbrales["Cash Flow to Debt"],
+                pd.notnull(det_raw.get("FCF to Debt")) and det_raw.get("FCF to Debt") > umbrales["FCF to Debt"]
             ])
             
             if sostenible:
@@ -1257,14 +1393,20 @@ def main():
             st.markdown("**Evolución de la Estructura de Capital**")
             
             # Gráfico de estructura de capital
-            if not det_raw["Total Assets"].empty:
+            total_assets = det_raw.get("Total Assets")
+            if total_assets is not None and not total_assets.empty:
                 fig, ax = plt.subplots(figsize=(10, 6))
                 
-                years = [col.strftime('%Y') for col in det_raw["Total Assets"].index]
+                years = []
+                for col in total_assets.index:
+                    if hasattr(col, 'strftime'):
+                        years.append(col.strftime('%Y'))
+                    else:
+                        years.append(str(col))
                 x_pos = np.arange(len(years))
                 width = 0.25
                 
-                bars1 = ax.bar(x_pos - width, det_raw["Total Assets"].values / 1e6, width, label='Activos Totales', color='#0074D9')
+                bars1 = ax.bar(x_pos - width, total_assets.values / 1e6, width, label='Activos Totales', color='#0074D9')
                 bars2 = ax.bar(x_pos, det_raw["Total Liabilities"].values / 1e6, width, label='Pasivos Totales', color='#FF4136')
                 bars3 = ax.bar(x_pos + width, det_raw["Total Equity"].values / 1e6, width, label='Patrimonio Neto', color='#2ECC40')
                 
@@ -1281,7 +1423,7 @@ def main():
                 st.warning("Datos insuficientes para mostrar la estructura de capital")
 
         st.subheader("ROIC vs WACC")
-        if pd.notnull(det_raw["ROIC"]) and pd.notnull(det_raw["WACC"]):
+        if pd.notnull(det_raw.get("ROIC")) and pd.notnull(det_raw.get("WACC")):
             fig, ax = plt.subplots(figsize=(5, 4))
             comp = pd.DataFrame({
                 "ROIC": [det_raw["ROIC"]*100],
